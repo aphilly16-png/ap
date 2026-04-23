@@ -1,0 +1,359 @@
+// SalvageHire — data model.
+//
+// UK GDPR notes:
+// - PII (name, DOB, address, phone, email, licence images) lives on `Customer`
+//   and `LicenceAsset`. Images are stored in S3 under KMS envelope encryption;
+//   we only store the S3 key, the KMS key alias, and a hash.
+// - Retention is enforced via `retainUntil` + a scheduled job in packages/agents.
+// - Every access to PII is logged via `PiiAccessLog`.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Users / RBAC ----------
+
+enum Role {
+  OWNER
+  ADMIN
+  CUSTOMER_PORTAL
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  name      String
+  role      Role
+  createdAt DateTime @default(now())
+
+  approvals   Approval[]
+  activities  AgentActivity[]
+}
+
+// ---------- Customers & onboarding ----------
+
+enum OnboardingStatus {
+  PENDING_REVIEW   // agent flagged, operator must review
+  VERIFIED
+  REJECTED
+}
+
+model Customer {
+  id              String           @id @default(cuid())
+  fullName        String
+  dateOfBirth     DateTime
+  addressLine1    String
+  addressLine2    String?
+  city            String
+  postcode        String
+  phone           String
+  email           String           @unique
+  consentGivenAt  DateTime
+  consentSig      String           // base64 data URL of signature (pointer to S3 in prod)
+  onboardingStatus OnboardingStatus @default(PENDING_REVIEW)
+  ocrConfidence   Float?
+  addressMatch    Boolean?
+  livenessScore   Float?
+  retainUntil     DateTime         // GDPR retention clock
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  licences  LicenceAsset[]
+  hires     Hire[]
+  fines     Fine[]
+  invoices  Invoice[]
+
+  @@index([postcode])
+  @@index([createdAt])
+}
+
+model LicenceAsset {
+  id            String   @id @default(cuid())
+  customerId    String
+  customer      Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  side          String   // "front" | "back"
+  s3Key         String
+  sha256        String
+  kmsKeyAlias   String
+  ocrJson       Json?
+  uploadedAt    DateTime @default(now())
+}
+
+// ---------- Vehicles ----------
+
+enum RagStatus {
+  GREEN
+  AMBER
+  RED
+}
+
+model Vehicle {
+  id            String   @id @default(cuid())
+  vrn           String   @unique
+  make          String
+  model         String
+  year          Int
+  v5cRef        String?  // V5C 11-digit reference
+  colour        String?
+  motExpiry     DateTime?
+  taxStatus     String?  // e.g. "Taxed"
+  taxDueDate    DateTime?
+  mileage       Int?
+  rag           RagStatus @default(GREEN)
+  marketValue   Int?     // pence
+  salvageValue  Int?     // pence (salvage-adjusted)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  hires         Hire[]
+  fines         Fine[]
+  serviceEvents ServiceEvent[]
+  repairs       RepairInvoice[]
+
+  @@index([rag])
+}
+
+// ---------- Hires / agreements ----------
+
+enum HireStatus {
+  DRAFT
+  SENT_FOR_SIGNATURE
+  ACTIVE
+  COMPLETED
+  CANCELLED
+}
+
+model Hire {
+  id             String     @id @default(cuid())
+  customerId     String
+  customer       Customer   @relation(fields: [customerId], references: [id])
+  vehicleId      String
+  vehicle        Vehicle    @relation(fields: [vehicleId], references: [id])
+  startAt        DateTime
+  endAt          DateTime
+  dailyRatePence Int
+  status         HireStatus @default(DRAFT)
+  agreementId    String?    @unique
+  agreement      Agreement? @relation(fields: [agreementId], references: [id])
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+
+  fines    Fine[]
+  invoices Invoice[]
+
+  @@index([vehicleId, startAt, endAt])
+  @@index([customerId])
+}
+
+model Agreement {
+  id             String   @id @default(cuid())
+  s3KeyDraft     String
+  s3KeySigned    String?
+  adobeAgreementId String?
+  sentAt         DateTime?
+  signedAt       DateTime?
+  createdAt      DateTime @default(now())
+
+  hire Hire?
+}
+
+// ---------- Fines / PCNs ----------
+
+enum FineStatus {
+  RECEIVED
+  MATCHED
+  TOL_PREPARED     // Transfer of Liability pack ready
+  TOL_SENT
+  PAID_BY_CUSTOMER
+  DISPUTED
+  WRITTEN_OFF
+}
+
+model Fine {
+  id              String     @id @default(cuid())
+  vehicleId       String
+  vehicle         Vehicle    @relation(fields: [vehicleId], references: [id])
+  hireId          String?
+  hire            Hire?      @relation(fields: [hireId], references: [id])
+  customerId      String?
+  customer        Customer?  @relation(fields: [customerId], references: [id])
+  issuingAuthority String
+  pcnNumber       String     @unique
+  offenceAt       DateTime
+  location        String
+  amountPence     Int
+  status          FineStatus @default(RECEIVED)
+  scanS3Key       String
+  ocrJson         Json?
+  tolPackS3Key    String?
+  challengeUrl    String?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  @@index([vehicleId, offenceAt])
+}
+
+// ---------- Invoicing ----------
+
+model Invoice {
+  id           String   @id @default(cuid())
+  customerId   String
+  customer     Customer @relation(fields: [customerId], references: [id])
+  hireId       String?
+  hire         Hire?    @relation(fields: [hireId], references: [id])
+  amountPence  Int
+  description  String
+  dueAt        DateTime
+  paidAt       DateTime?
+  createdAt    DateTime @default(now())
+}
+
+// ---------- Maintenance ----------
+
+enum ServiceKind {
+  SERVICE
+  MOT
+  TAX
+  REPAIR
+}
+
+model ServiceEvent {
+  id         String      @id @default(cuid())
+  vehicleId  String
+  vehicle    Vehicle     @relation(fields: [vehicleId], references: [id])
+  kind       ServiceKind
+  dueAt      DateTime
+  completedAt DateTime?
+  dealer     String?
+  phone      String?
+  notes      String?
+  createdAt  DateTime    @default(now())
+}
+
+model RepairInvoice {
+  id          String   @id @default(cuid())
+  vehicleId   String
+  vehicle     Vehicle  @relation(fields: [vehicleId], references: [id])
+  s3Key       String
+  amountPence Int
+  invoiceDate DateTime
+  ocrJson     Json?
+  createdAt   DateTime @default(now())
+}
+
+// ---------- Procurement ----------
+
+enum OpportunitySource {
+  COPART_UK
+  IAA
+  EBAY_MOTORS
+  AUTOTRADER
+  CAR_AND_CLASSIC
+  FACEBOOK_MARKETPLACE
+}
+
+model ProcurementStrategy {
+  id             String   @id @default(cuid())
+  name           String
+  make           String?
+  model          String?
+  maxBidPence    Int
+  damageCategory String?  // Cat S, Cat N, etc.
+  maxMileage     Int?
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+
+  opportunities Opportunity[]
+}
+
+model Opportunity {
+  id            String            @id @default(cuid())
+  strategyId    String
+  strategy      ProcurementStrategy @relation(fields: [strategyId], references: [id])
+  source        OpportunitySource
+  listingUrl    String
+  make          String
+  model         String
+  year          Int
+  mileage       Int?
+  priceHintPence Int?
+  damageCategory String?
+  score         Float             // 0..1
+  createdAt     DateTime          @default(now())
+}
+
+// ---------- Agent orchestration ----------
+
+enum AgentName {
+  ONBOARDING
+  HIRE
+  FINES
+  FLEET
+  PROCUREMENT
+  ANALYTICS
+}
+
+model AgentActivity {
+  id         String    @id @default(cuid())
+  agent      AgentName
+  action     String
+  summary    String
+  citations  Json?     // [{source, snippet}]
+  reasoning  String?
+  toolInput  Json?
+  toolOutput Json?
+  actorId    String?
+  actor      User?     @relation(fields: [actorId], references: [id])
+  createdAt  DateTime  @default(now())
+
+  approval Approval?
+
+  @@index([agent, createdAt])
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ApprovalKind {
+  SEND_CONTRACT
+  SUBMIT_PCN_CHALLENGE
+  POST_PURCHASE_BID
+  ERASE_CUSTOMER       // GDPR right-to-erasure
+  DEFLEET_VEHICLE
+}
+
+model Approval {
+  id          String         @id @default(cuid())
+  kind        ApprovalKind
+  status      ApprovalStatus @default(PENDING)
+  activityId  String         @unique
+  activity    AgentActivity  @relation(fields: [activityId], references: [id])
+  reviewerId  String?
+  reviewer    User?          @relation(fields: [reviewerId], references: [id])
+  decidedAt   DateTime?
+  note        String?
+  createdAt   DateTime       @default(now())
+
+  @@index([status, createdAt])
+}
+
+// ---------- GDPR audit ----------
+
+model PiiAccessLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  customerId String?
+  field      String
+  reason     String
+  createdAt  DateTime @default(now())
+
+  @@index([customerId, createdAt])
+}
